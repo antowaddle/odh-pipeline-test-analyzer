@@ -6,7 +6,7 @@ Orchestrates the full analysis workflow inside a container:
   1. Validates required environment variables
   2. Clones odh-dashboard if FRONTEND_REPO_PATH is not set
   3. Runs comprehensive_analysis.py (automated analysis)
-  4. Optionally runs Claude Code agent for deep analysis + Slack/Jira posting
+  4. Optionally runs the opencode (EnMaaS) agent for deep analysis + Slack/Jira posting
 
 Usage:
   python scripts/ci_entrypoint.py
@@ -18,7 +18,7 @@ Environment variables:
   JENKINS_USER                Jenkins username (required)
   JENKINS_TOKEN               Jenkins API token (required)
   FRONTEND_REPO_PATH          Path to odh-dashboard clone (optional, auto-cloned if missing)
-  SKIP_DEEP_ANALYSIS          Set to "true" to skip Claude Code agent step (runs by default)
+  SKIP_DEEP_ANALYSIS          Set to "true" to skip the deep-analysis agent step (runs by default)
   SKIP_RERUN                  Set to "true" to skip test reruns
   SKIP_SLACK                  Set to "true" to skip Slack posting
   SKIP_JIRA                   Set to "true" to skip Jira operations
@@ -26,18 +26,13 @@ Environment variables:
   CLUSTER_PASSWORD            Cluster admin password (optional, from odhcluster test-variables.yml)
   CLUSTER_API_URL             Override cluster API URL (optional — auto-extracted from build console)
 
-Claude API auth (one of the following, unless SKIP_DEEP_ANALYSIS=true):
-  Option A — Direct Anthropic API:
-    ANTHROPIC_API_KEY          Anthropic API key
-
-  Option B — Google Vertex AI:
-    CLAUDE_CODE_USE_VERTEX     Set to "1"
-    ANTHROPIC_VERTEX_PROJECT_ID  GCP project ID
-    CLOUD_ML_REGION            GCP region (e.g. us-east5)
-    + Google Cloud credentials via one of:
-      - GOOGLE_APPLICATION_CREDENTIALS pointing to a service account JSON key
-      - Mounted gcloud config (~/.config/gcloud)
-      - GKE Workload Identity (automatic)
+Deep-analysis agent auth (unless SKIP_DEEP_ANALYSIS=true):
+  EnMaaS (opencode + free hosted models):
+    ENMAAS_API_KEY             EnMaaS key (Atlas-issued; VPN)
+    ENMAAS_BASE_URL            Gateway URL (default https://api.enmaas.devshift.net/v1)
+    ATFA_MODEL                 Primary model (default rits/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+    ATFA_MODEL_FALLBACKS       Comma-separated free fallback models
+    ATFA_AGENT_TIMEOUT_MIN     Per-model agent timeout in minutes (default 45)
 """
 import json
 import os
@@ -65,14 +60,40 @@ def is_false(env_var: str) -> bool:
     return os.getenv(env_var, "").lower() == "false"
 
 
-def has_claude_auth() -> bool:
-    """Check if Claude API authentication is configured (direct or Vertex)."""
-    if os.getenv("ANTHROPIC_API_KEY"):
-        return True
-    if os.getenv("CLAUDE_CODE_USE_VERTEX", "").lower() in ("1", "true"):
-        if os.getenv("ANTHROPIC_VERTEX_PROJECT_ID") and os.getenv("CLOUD_ML_REGION"):
-            return True
-    return False
+DEFAULT_ENMAAS_BASE_URL = "https://api.enmaas.devshift.net/v1"
+DEFAULT_ENMAAS_MODEL = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+DEFAULT_ENMAAS_FALLBACKS = "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4,rits/zai-org/glm-5-3"
+
+
+def enmaas_api_key() -> str:
+    """EnMaaS key (Atlas-issued). Accepts the CI/library env name too."""
+    return os.getenv("ENMAAS_API_KEY") or os.getenv("TFA_ENMAAS_API_KEY") or ""
+
+
+def agent_provider() -> str:
+    """Deep-analysis agent provider. EnMaaS is the only supported backend."""
+    return "enmaas" if enmaas_api_key() else ""
+
+
+def has_agent_auth() -> bool:
+    """Check if the EnMaaS deep-analysis agent is configured."""
+    return agent_provider() != ""
+
+
+def enmaas_model_chain() -> list:
+    """Ordered free hosted model chain (primary + fallbacks); enforces rits/ only."""
+    primary = os.getenv("ATFA_MODEL", DEFAULT_ENMAAS_MODEL).strip()
+    extra = os.getenv("ATFA_MODEL_FALLBACKS", DEFAULT_ENMAAS_FALLBACKS)
+    chain = []
+    for model in [primary] + [m.strip() for m in extra.split(",") if m.strip()]:
+        if not model.startswith("rits/"):
+            raise SystemExit(
+                f"ATFA model '{model}' is not a hosted/free EnMaaS model "
+                "(must start with 'rits/'); budgeted commercial models are not allowed"
+            )
+        if model not in chain:
+            chain.append(model)
+    return chain
 
 
 def _validate_slack_tokens(xoxc: str, xoxd: str) -> tuple[bool, str]:
@@ -148,11 +169,11 @@ def _validate_and_configure_slack_mcp(config: dict) -> bool:
 
 
 def configure_mcp_servers():
-    """Write MCP server config to ~/.claude.json with actual token values from env."""
+    """Write MCP server config to ~/.mcp.json with actual token values from env."""
     home = Path(os.environ.get("HOME", "/opt/app-root/src"))
-    claude_json_path = home / ".claude.json"
+    mcp_json_path = home / ".mcp.json"
 
-    config = {"projects": {"/app": {"hasTrustDialogAccepted": True}}, "mcpServers": {}}
+    config = {"mcpServers": {}}
 
     # Slack MCP — configured when SLACK_XOXC_TOKEN and SLACK_XOXD_TOKEN are set.
     # Session tokens (xoxc/xoxd) expire every 2-4 weeks; refresh in Vault when needed.
@@ -170,8 +191,58 @@ def configure_mcp_servers():
     else:
         log(f"MCP: Kubernetes server skipped (no kubeconfig at {kubeconfig})")
 
-    claude_json_path.write_text(json.dumps(config))
-    log(f"MCP: Config written to {claude_json_path}")
+    mcp_json_path.write_text(json.dumps(config))
+    log(f"MCP: Config written to {mcp_json_path}")
+
+    if agent_provider() == "enmaas":
+        configure_opencode_config()
+
+
+def configure_opencode_config():
+    """Write the opencode config (EnMaaS provider + MCP servers) for the enmaas agent."""
+    home = Path(os.environ.get("HOME", "/opt/app-root/src"))
+    servers = {}
+    mcp_cfg = home / ".mcp.json"
+    if mcp_cfg.exists():
+        for name, spec in (json.loads(mcp_cfg.read_text()).get("mcpServers") or {}).items():
+            entry = {"type": "local", "command": [spec["command"]] + list(spec.get("args") or [])}
+            if spec.get("env"):
+                entry["environment"] = spec["env"]
+            servers[name] = entry
+
+    chain = enmaas_model_chain()
+    models = {
+        model: {"name": model.split("/")[-1][:48], "limit": {"context": 1048576, "output": 131072}}
+        for model in chain
+    }
+    # opencode 1.19.x (V1 config) only understands the `provider` (singular) schema:
+    # `providers` is silently dropped (logged as "unsupported ... cannot be represented in V1"),
+    # which leaves the model unresolvable ("ProviderModelNotFoundError" → misleading
+    # "Unexpected server error"). Custom providers use an AI SDK package via `npm` and
+    # `options` (baseURL + apiKey), not `package`/`settings`/`env`.
+    key_var = "ENMAAS_API_KEY" if os.getenv("ENMAAS_API_KEY") else "TFA_ENMAAS_API_KEY"
+    opencode_config = {
+        "model": f"enmaas/{chain[0]}",
+        "default_agent": "tfa",
+        "provider": {
+            "enmaas": {
+                "name": "EnMaaS",
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {
+                    "baseURL": os.getenv("ENMAAS_BASE_URL", DEFAULT_ENMAAS_BASE_URL),
+                    "apiKey": f"{{env:{key_var}}}",
+                },
+                "models": models,
+            }
+        },
+        "mcp": {"servers": servers},
+        "agents": {"tfa": {"description": "Agentic TFA deep analysis", "mode": "primary"}},
+    }
+    path = home / ".config" / "opencode" / "opencode.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(opencode_config, indent=1))
+    os.environ["OPENCODE_CONFIG"] = str(path)
+    log(f"Agent: opencode config written to {path} (models: {', '.join(chain)})")
 
 
 def validate_env():
@@ -189,10 +260,9 @@ def validate_env():
         if not os.getenv(var):
             missing.append(f"  {var} — {desc}")
 
-    if not is_true("SKIP_DEEP_ANALYSIS") and not has_claude_auth():
+    if not is_true("SKIP_DEEP_ANALYSIS") and not has_agent_auth():
         missing.append(
-            "  Claude auth — set ANTHROPIC_API_KEY or "
-            "(CLAUDE_CODE_USE_VERTEX=1 + ANTHROPIC_VERTEX_PROJECT_ID + CLOUD_ML_REGION), "
+            "  EnMaaS auth — set ENMAAS_API_KEY (free hosted models via opencode), "
             "or set SKIP_DEEP_ANALYSIS=true"
         )
 
@@ -559,7 +629,7 @@ def find_previous_build_ticket(build_number: str, product: str) -> str:
         import httpx
 
         jql = (
-            f'project = RHOAIENG AND summary ~ "Nightly Analysis" '
+            f'project = RHAI AND summary ~ "Nightly Analysis" '
             f'AND summary ~ "{name}" '
             f"ORDER BY created DESC"
         )
@@ -682,7 +752,7 @@ For each real failure listed above, do ALL of the following (skip nothing):
 1e. Use K8s MCP tools to check pod health in redhat-ods-applications and redhat-ods-operator.
 1f. Check operator age/version — use tracer output or `oc get csv` in redhat-ods-operator.
 1g. Search Jira: read {prev_ticket or 'the previous build ticket'} comments for this same failure.
-1h. Search RHOAIENG for open bugs mentioning this test name or error. Note key, status, assignee.
+1h. Search RHAI for open bugs mentioning this test name or error. Note key, status, assignee.
 1i. Search odh-dashboard repo for recent PRs touching the test file or related components. Use `gh pr list` and `gh api repos/opendatahub-io/odh-dashboard/commits`.
 1j. Read the test source in the odh-dashboard repo: frontend/src/__tests__/cypress/cypress/tests/e2e/
 
@@ -785,28 +855,34 @@ The context log at {slack_context_log} is mandatory — it proves you gathered c
 
 
 def run_deep_analysis(build_number: str, product: str, skip_slack: bool = False, dsc_status: dict | None = None) -> int:
-    """Run Claude Code agent for the full workflow. Returns 0 on success."""
+    """Run the opencode (EnMaaS) agent for the full workflow. Returns 0 on success."""
     prompt = build_deep_analysis_prompt(build_number, product, skip_slack=skip_slack, dsc_status=dsc_status)
 
     if DEEP_ANALYSIS_OUTPUT.exists():
         DEEP_ANALYSIS_OUTPUT.unlink()
 
-    cmd = [
-        "claude",
-        "-p", prompt,
-        "--dangerously-skip-permissions",
-    ]
+    if not has_agent_auth():
+        log("Deep analysis: FAILED — ENMAAS_API_KEY is not set")
+        return 1
 
-    use_vertex = os.getenv("CLAUDE_CODE_USE_VERTEX", "").lower() in ("1", "true")
-    if use_vertex:
-        os.environ["CLAUDE_CODE_USE_VERTEX"] = "1"
-    auth_mode = "Vertex AI" if use_vertex else "Anthropic API"
-    log(f"Running Claude Code agent for deep analysis (auth: {auth_mode})...")
-    result = subprocess.run(cmd, cwd=str(PROJECT_ROOT))
-
-    if result.returncode != 0:
-        log(f"Claude Code agent exited with code {result.returncode}")
-        return result.returncode
+    timeout_min = int(os.getenv("ATFA_AGENT_TIMEOUT_MIN", "45") or 45)
+    timeout_sec = max(5, timeout_min) * 60
+    chain = enmaas_model_chain()
+    log(f"Running opencode agent for deep analysis (auth: EnMaaS, models: {', '.join(chain)})...")
+    for model in chain:
+        DEEP_ANALYSIS_OUTPUT.unlink(missing_ok=True)
+        cmd = ["opencode", "run", "--model", f"enmaas/{model}", "--auto", prompt]
+        try:
+            result = subprocess.run(cmd, cwd=str(PROJECT_ROOT), timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            log(f"Agent timed out after {timeout_min} min (model: {model})")
+            continue
+        if result.returncode == 0 and DEEP_ANALYSIS_OUTPUT.exists():
+            break
+        log(f"Agent model {model} failed (exit {result.returncode}); trying next")
+    else:
+        log("Agent workflow failed for every EnMaaS model — reports will not contain deep analysis")
+        return 1
 
     if not DEEP_ANALYSIS_OUTPUT.exists():
         log(f"Deep analysis: FAILED — agent did not write {DEEP_ANALYSIS_OUTPUT}")
@@ -948,15 +1024,15 @@ def main():
         log("Skipping deep analysis — Phase 1 failed (missing artifacts or fatal error)")
         skip_deep = True
 
-    # Configure MCP servers for Claude Code (Slack, K8s)
+    # Configure MCP servers for the agent (Slack, K8s)
     if not skip_deep:
         configure_mcp_servers()
 
-    # Phase 2: Claude Code agent — full workflow (deep analysis, Jira, Slack)
+    # Phase 2: opencode agent — full workflow (deep analysis, Jira, Slack)
     deep_rc = 0
     if not skip_deep:
         log("")
-        log("Phase 2: Agent workflow (Claude Code)")
+        log("Phase 2: Agent workflow (opencode)")
         log("-" * 40)
         deep_rc = run_deep_analysis(build_number, product, skip_slack=skip_slack, dsc_status=dsc_status)
 
